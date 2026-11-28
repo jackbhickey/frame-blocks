@@ -1,0 +1,57 @@
+; Engine configuration file.
+; Target: Godot 4.7.x, Steam Frame (OpenXR, Linux arm64).
+
+config_version=5
+
+[application]
+
+config/name="Frame Blocks"
+config/description="A falling-block puzzle game in VR for the Steam Frame, with per-eye contrast (dichoptic) settings."
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "Mobile")
+; Print lines reach a log file at once (the Steam Frame build logs stdout: frame/run.sh).
+run/flush_stdout_on_print=true
+
+[display]
+
+; The headset drives the frame rate; vsync on the desktop window would only slow it.
+window/vsync/vsync_mode=0
+
+[rendering]
+
+; Mobile renderer (Vulkan): the usual choice for standalone XR. The Frame has Turnip (Vulkan).
+renderer/rendering_method="mobile"
+textures/vram_compression/import_etc2_astc=true
+anti_aliasing/quality/msaa_3d=2
+
+[shader_globals]
+
+; Which eye is the weak (amblyopic) one: 0 = left, 1 = right.
+dichoptic_weak_eye={
+"type": "int",
+"value": 0
+}
+; Master switch: false shows every element at full contrast to both eyes.
+dichoptic_enabled={
+"type": "bool",
+"value": true
+}
+
+[xr]
+
+openxr/enabled=true
+; 2 = local floor
+openxr/reference_space=2
+openxr/foveation_level=2
+openxr/foveation_dynamic=true
+; The runtime's own controller models (SteamVR offers XR_EXT_render_model): see
+; OpenXRRenderModelManager in scenes/main.tscn.
+openxr/extensions/render_model=true
+; Eye gaze (XR_EXT_eye_gaze_interaction): the Frame's only gaze API, one combined ray. Streaming
+; from a PC needs SteamVR > Steam Link > "Share eye tracking data to other apps on this PC".
+openxr/extensions/eye_gaze_interaction=true
+shaders/enabled=true
+
+[autoload]
+
+Settings="*res://scripts/settings.gd"

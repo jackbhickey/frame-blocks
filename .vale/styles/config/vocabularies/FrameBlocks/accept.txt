@@ -1,0 +1,14 @@
+[Gg]odot
+OpenXR
+SteamVR
+amblyopia
+(?i)dichoptic
+(?i)nonius
+(?i)gamepad
+(?i)thumbsticks?
+Esc
+(?i)shaders?
+foveated
+tetrs
+Tetris
+NullpoMino

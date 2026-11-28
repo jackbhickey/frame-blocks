@@ -1,0 +1,75 @@
+[gd_scene load_steps=10 format=3]
+
+[ext_resource type="Script" path="res://scripts/xr_start.gd" id="1_xr"]
+[ext_resource type="Script" path="res://scripts/game/board_view.gd" id="2_board"]
+[ext_resource type="Script" path="res://scripts/game/controls.gd" id="3_controls"]
+[ext_resource type="Script" path="res://scripts/controller_models.gd" id="4_models"]
+[ext_resource type="Script" path="res://scripts/balance/balance_view.gd" id="5_balance"]
+[ext_resource type="Script" path="res://scripts/balance/eye_check_view.gd" id="6_eyecheck"]
+
+[sub_resource type="Environment" id="Environment_1"]
+background_mode = 1
+background_color = Color(0.03, 0.03, 0.04, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.5, 0.5, 0.5, 1)
+
+[sub_resource type="CapsuleMesh" id="CapsuleMesh_hand"]
+radius = 0.02
+height = 0.11
+
+[sub_resource type="StandardMaterial3D" id="Material_hand"]
+albedo_color = Color(0.55, 0.6, 0.7, 1)
+
+[node name="Main" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_1")
+
+[node name="Light" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.866, 0.25, -0.433, 0, 0.866, 0.5, 0.5, -0.433, 0.75, 0, 2, 0)
+light_energy = 1.2
+
+[node name="XROrigin3D" type="XROrigin3D" parent="."]
+script = ExtResource("1_xr")
+
+[node name="XRCamera3D" type="XRCamera3D" parent="XROrigin3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.2, 0)
+
+[node name="BalanceView" type="Node3D" parent="XROrigin3D/XRCamera3D"]
+script = ExtResource("5_balance")
+
+[node name="EyeCheck" type="Node3D" parent="XROrigin3D/XRCamera3D"]
+script = ExtResource("6_eyecheck")
+
+[node name="LeftHand" type="XRController3D" parent="XROrigin3D"]
+tracker = &"left_hand"
+
+[node name="Fallback" type="MeshInstance3D" parent="XROrigin3D/LeftHand"]
+transform = Transform3D(1, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0)
+mesh = SubResource("CapsuleMesh_hand")
+surface_material_override/0 = SubResource("Material_hand")
+
+[node name="RightHand" type="XRController3D" parent="XROrigin3D"]
+tracker = &"right_hand"
+
+[node name="Fallback" type="MeshInstance3D" parent="XROrigin3D/RightHand"]
+transform = Transform3D(1, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0)
+mesh = SubResource("CapsuleMesh_hand")
+surface_material_override/0 = SubResource("Material_hand")
+
+[node name="ControllerModels" type="OpenXRRenderModelManager" parent="XROrigin3D" node_paths=PackedStringArray("fallbacks")]
+script = ExtResource("4_models")
+fallbacks = [NodePath("../LeftHand/Fallback"), NodePath("../RightHand/Fallback")]
+
+[node name="Controls" type="Node" parent="." node_paths=PackedStringArray("left_hand", "right_hand")]
+script = ExtResource("3_controls")
+left_hand = NodePath("../XROrigin3D/LeftHand")
+right_hand = NodePath("../XROrigin3D/RightHand")
+
+[node name="Board" type="Node3D" parent="." node_paths=PackedStringArray("controls", "camera", "balance", "eye_check")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.78, -0.65)
+script = ExtResource("2_board")
+controls = NodePath("../Controls")
+camera = NodePath("../XROrigin3D/XRCamera3D")
+balance = NodePath("../XROrigin3D/XRCamera3D/BalanceView")
+eye_check = NodePath("../XROrigin3D/XRCamera3D/EyeCheck")
