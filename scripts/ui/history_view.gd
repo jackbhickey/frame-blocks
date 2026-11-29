@@ -8,7 +8,7 @@ extends Node3D
 const WIDTH := 0.78
 const HEIGHT := 0.62
 const PAD := 0.032
-const PAGES := ["Play", "Balance", "Eye checks", "Records"]
+const PAGES := ["Play", "Balance", "Vision", "Eye checks", "Records"]
 const ROW := 0.031
 const MONTHS := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 const L := HORIZONTAL_ALIGNMENT_LEFT
@@ -80,6 +80,17 @@ static func short_date(s: String) -> String:
 	return "%d %s" % [s.substr(8, 2).to_int(), MONTHS[clampi(m - 1, 0, 11)]]
 
 
+## Finest disparity placed three pieces running without a peek, over all depth mode games.
+func _depth_best() -> String:
+	var path := _play_path().get_base_dir().path_join(DepthLogic.LOG_PATH.get_file())
+	var best := -1.0
+	for r in read_csv(path):
+		var b: float = r.get("best_run_arcsec", "").to_float()
+		if b > 0.0 and (best < 0.0 or b < best):
+			best = b
+	return "-" if best < 0.0 else "%d arcsec" % roundi(best)
+
+
 func _play_path() -> String:
 	return progress.csv_path if progress else "user://play_log.csv"
 
@@ -108,8 +119,9 @@ func _build() -> void:
 	match page:
 		0: _page_play()
 		1: _page_balance()
-		2: _page_eye()
-		3: _page_records()
+		2: _page_vision()
+		3: _page_eye()
+		4: _page_records()
 
 	UI.hints(self, [["B", "back"], ["stick", "page"]], Vector3(left, -HEIGHT / 2.0 + PAD - 0.002, 0.002))
 
@@ -234,6 +246,55 @@ func _page_balance() -> void:
 		["Gaze", 0.55, R], ["Note", 0.58, L]], rows, y, tint)
 
 
+## Sharpness (both eyes) and depth results. The chart counts the weak eye's chart lines
+## above 6/120 (logMAR 1.3): one block per line, so taller is sharper.
+func _page_vision() -> void:
+	var acuity := read_csv(VisionTestView.ACUITY_LOG)
+	var stereo := read_csv(VisionTestView.STEREO_LOG)
+	if acuity.is_empty() and stereo.is_empty():
+		_empty("No sharpness or depth tests yet.\nThey're on the start screen, under EYES.")
+		return
+	var y := -0.012
+	var weak := acuity.filter(func(r): return r.eye == "weak")
+	if not weak.is_empty():
+		var recent := weak.slice(maxi(0, weak.size() - 12))
+		var values := []
+		var labels := []
+		var tops := []
+		var colors := []
+		for r in recent:
+			values.append(maxf(0.0, (AcuityLogic.EASIEST - r.logmar.to_float()) * 10.0))
+			labels.append(short_date(r.date))
+			tops.append(r.snellen_6)
+			colors.append(UI.PIECES[2] if r.at_limit != "yes" else UI.FAINT)
+		y = _chart(values, labels, tops, colors, 1.0,
+			"WEAK EYE SHARPNESS, ONE BLOCK = ONE CHART LINE   taller is sharper; grey: at the headset's limit")
+	var rows := []
+	var tint := []
+	for i in range(acuity.size() - 1, maxi(-1, acuity.size() - 5), -1):
+		var r: Dictionary = acuity[i]
+		var lim: bool = r.at_limit == "yes"
+		rows.append([short_date(r.date) + "  " + r.date.substr(11, 5),
+			("Weak" if r.eye == "weak" else "Good") + " (" + r.side + ")", r.snellen_6,
+			"%.2f" % r.logmar.to_float(), "headset limit" if lim else ""])
+		tint.append([UI.TEXT, UI.TEXT, UI.TEXT, UI.DIM, UI.FAINT])
+	if not rows.is_empty():
+		_table([["Sharpness", 0.0, L], ["Eye", 0.20, L], ["Chart", 0.42, R], ["logMAR", 0.53, R],
+			["", 0.56, L]], rows, y, tint)
+		y -= 0.022 + ROW * rows.size() + 0.03
+	rows = []
+	tint = []
+	for i in range(stereo.size() - 1, maxi(-1, stereo.size() - 3), -1):
+		var s: Dictionary = stereo[i]
+		var none: bool = s.none_seen == "yes"
+		rows.append([short_date(s.date) + "  " + s.date.substr(11, 5),
+			"none seen" if none else "%s seconds of arc" % s.arcsec,
+			"headset limit" if s.at_limit == "yes" else ""])
+		tint.append([UI.TEXT, UI.WARN if none else UI.TEXT, UI.FAINT])
+	if not rows.is_empty():
+		_table([["Depth", 0.0, L], ["Finest depth seen", 0.20, L], ["", 0.56, L]], rows, y, tint)
+
+
 func _page_eye() -> void:
 	var checks := read_csv(EyeCheckView.LOG_PATH)
 	if checks.is_empty():
@@ -268,6 +329,7 @@ func _page_records() -> void:
 		["Sprint (40 lines)", "fastest", sprint],
 		["Ultra (2 minutes)", "best score", str(int(rec.get("ultra", 0))) if rec.has("ultra") else "-"],
 		["Zen", "most lines", str(int(rec.get("zen", 0))) if rec.has("zen") else "-"],
+		["Depth mode", "finest depth", _depth_best()],
 	]
 	UI.text(_body, "PERSONAL BESTS", 28, UI.FAINT, Vector3(-(WIDTH - 2 * PAD) / 2.0, -0.006, 0.002))
 	_table([["", 0.0, L], ["", 0.40, R], ["", 0.716, R]], rows, -0.012)

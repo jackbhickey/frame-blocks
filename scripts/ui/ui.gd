@@ -134,7 +134,7 @@ static func hints(parent: Node, pairs: Array, pos: Vector3) -> void:
 	for p in pairs:
 		var w := 0.022
 		if p[0] == "A" or p[0] == "B":
-			button(parent, p[0], Vector3(x + w / 2.0, pos.y, pos.z), GOOD if p[0] == "A" else PIECES[6])
+			button(parent, p[0], Vector3(x + w / 2.0, pos.y, pos.z), GOOD if p[0] == "A" else Color(1.0, 0.36, 0.36))
 		else:
 			var k := text(parent, p[0], 30, TEXT, Vector3(x, pos.y, pos.z))
 			w = text_width(k)

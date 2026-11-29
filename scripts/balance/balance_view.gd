@@ -50,6 +50,11 @@ var fixation_breaks := 0     # flashes repeated because the gaze strayed
 var _flash_max := -1.0       # largest gaze angle during this flash, -1 = no samples
 var _redos := 0
 var _wait := 0.0             # time in FIXATE in total (for FIX_GIVE_UP)
+## The gaze must stay off target this long to count as looking away: a blink or one noisy
+## sample (common on the native Frame build) is shorter, a real look away is longer.
+const STRAY_TIME := 0.08
+var _stray := 0.0            # how long the gaze has been off target without a break
+var _flash_broke := false    # the gaze left the cross for STRAY_TIME during this flash
 
 
 func _ready() -> void:
@@ -169,18 +174,23 @@ func handle(delta: float, input: GameInput) -> void:
 		Step.FIXATE:
 			_wait += delta
 			var a := Gaze.angle_to(_origin(), _cross.global_position)
-			if a > FIX_TOL and _wait < FIX_GIVE_UP:
+			_stray = _stray + delta if a > FIX_TOL else 0.0
+			if _stray >= STRAY_TIME and _wait < FIX_GIVE_UP:
 				_timer = 0.0   # wait until the eyes rest on the cross
 			if _timer >= FIXATE_TIME:
 				_flash_max = -1.0
+				_stray = 0.0
+				_flash_broke = false
 				_go(Step.FLASH)
 		Step.FLASH:
 			var a := Gaze.angle_to(_origin(), _cross.global_position)
 			if a >= 0.0:
 				gaze_samples += 1
 				_flash_max = maxf(_flash_max, a)
+			_stray = _stray + delta if a > FLASH_TOL else 0.0
+			_flash_broke = _flash_broke or _stray >= STRAY_TIME
 			if _timer >= FLASH_TIME:
-				if _flash_max > FLASH_TOL and _redos < MAX_REDOS:
+				if _flash_broke and _redos < MAX_REDOS:
 					_redos += 1
 					fixation_breaks += 1
 					_wait = 0.0

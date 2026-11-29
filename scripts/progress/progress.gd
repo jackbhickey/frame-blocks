@@ -3,9 +3,13 @@ extends RefCounted
 ## Play time, the daily contrast step and break reminders, following the ATS18 trial's
 ## schedule (docs/dichoptic-research.md section 3):
 ##   - after DECIDE_MINUTES of play in a day, decide once: if the player did well, the good
-##     eye's contrast goes up STEP for the next day, otherwise down STEP (10..100 %);
+##     eye's contrast goes one STEP_LOG step up for the next day (x1.26, capped at CAP_LOG above
+##     the last balance point), otherwise one step down (10..100 %);
 ##   - a break reminder every BREAK_MINUTES of play, and a notice at CAP_MINUTES a day
 ##     (the dose used in the studies; play can go on).
+## Depth mode play (scripts/game/depth_logic.gd) counts towards breaks, the daily notice and
+## the goal, but not towards "did well": the piece is harder to see there, so its pace says
+## nothing about the contrast. The decision waits for DECIDE_MINUTES of normal play.
 ## "Did well" = lines per minute today at least WELL_FRACTION of the last decided day's
 ## (at least MIN_LPM on the first day): holding your pace while the good eye gets
 ## stronger means the weak eye is keeping up.
@@ -16,12 +20,15 @@ extends RefCounted
 const DECIDE_MINUTES := 30.0
 const BREAK_MINUTES := 20.0
 const CAP_MINUTES := 60.0
-const STEP := 0.1
+const STEP_LOG := 0.1       # the daily step, in log10 units (a factor of about 1.26)
+## The step up never goes more than this far (log10 units, a factor of about 1.58) above the
+## last balance check's balance point (docs/balance-test-research.md section 3).
+const CAP_LOG := 0.2
 const MIN_CONTRAST := 0.1
 const MAX_CONTRAST := 1.0
 const MIN_LPM := 2.0
 const WELL_FRACTION := 0.9
-const HEADER := "date,minutes,games,lines,best_score,lines_per_minute,good_eye_contrast,did_well,next_contrast,double_vision_reports,gaze_tracked_pct,gaze_piece_or_landing_pct,gaze_in_well_pct"
+const HEADER := "date,minutes,games,lines,best_score,lines_per_minute,good_eye_contrast,did_well,next_contrast,double_vision_reports,gaze_tracked_pct,gaze_piece_or_landing_pct,gaze_in_well_pct,corrected,depth_minutes"
 ## Gaze within this many degrees of the falling piece or of where it will land (the
 ## ghost) counts as looking at it: players mostly watch the landing spot.
 const PIECE_TOL := 6.0
@@ -43,6 +50,9 @@ var double_reports := 0      # "I see double" presses in the balance check today
 var gaze_tracked := 0.0      # play seconds with a valid gaze sample (eye tracking)
 var gaze_on_piece := 0.0     # of those, seconds within PIECE_TOL of the piece or its landing spot
 var gaze_in_well := 0.0      # of those, seconds looking anywhere in the well
+var corrected := ""          # "yes" / "no" (Settings.corrected while playing), "mixed" if it changed
+var depth_seconds := 0.0     # of `seconds`, played in depth mode
+var depth_lines := 0         # of `lines`, cleared in depth mode
 
 var goal_met := false        # today's daily goal (lines) reached
 var goal_streak := 0         # days in a row the goal was reached, up to last_goal_day
@@ -50,6 +60,9 @@ var last_goal_day := ""
 ## Personal bests: marathon / ultra / zen best score or lines, sprint best time (seconds).
 var records := {}
 
+## Highest contrast a step up may reach: the last balance point x 10^CAP_LOG, or -1 for no
+## cap (no balance check yet). Not saved: the game sets it from Settings (set_balance).
+var balance_cap := -1.0
 var since_break := 0.0       # not saved: play since the last break reminder
 var cap_shown := false
 
@@ -78,6 +91,9 @@ func open(today: String, current_contrast: float) -> float:
 		gaze_tracked = c.get_value("today", "gaze_tracked", 0.0)
 		gaze_on_piece = c.get_value("today", "gaze_on_piece", 0.0)
 		gaze_in_well = c.get_value("today", "gaze_in_well", 0.0)
+		corrected = c.get_value("today", "corrected", "")
+		depth_seconds = c.get_value("today", "depth_seconds", 0.0)
+		depth_lines = c.get_value("today", "depth_lines", 0)
 		ref_lpm = c.get_value("history", "ref_lpm", -1.0)
 		goal_met = c.get_value("today", "goal_met", false)
 		goal_streak = c.get_value("history", "goal_streak", 0)
@@ -109,6 +125,9 @@ func _new_day(today: String, c: float) -> void:
 	gaze_tracked = 0.0
 	gaze_on_piece = 0.0
 	gaze_in_well = 0.0
+	corrected = ""
+	depth_seconds = 0.0
+	depth_lines = 0
 	goal_met = false
 	since_break = 0.0
 	cap_shown = false
@@ -118,15 +137,20 @@ func minutes() -> float:
 	return seconds / 60.0
 
 
+## Lines per minute of normal (not depth mode) play today.
 func lines_per_minute() -> float:
-	return 0.0 if seconds < 1.0 else lines / minutes()
+	var s := seconds - depth_seconds
+	return 0.0 if s < 1.0 else (lines - depth_lines) / (s / 60.0)
 
 
-## Adds play time. Returns "" or one event: "break", "cap" or "decided".
-func add_play(delta: float) -> String:
+## Adds play time (`depth`: in depth mode). Returns "" or one event: "break", "cap" or
+## "decided".
+func add_play(delta: float, depth := false) -> String:
 	seconds += delta
 	since_break += delta
-	if not decided and seconds >= DECIDE_MINUTES * 60.0:
+	if depth:
+		depth_seconds += delta
+	if not decided and seconds - depth_seconds >= DECIDE_MINUTES * 60.0:
 		_decide()
 		return "decided"
 	if not cap_shown and seconds >= CAP_MINUTES * 60.0:
@@ -144,9 +168,20 @@ func _decide() -> void:
 	var lpm := lines_per_minute()
 	var target := MIN_LPM if ref_lpm < 0.0 else maxf(MIN_LPM, ref_lpm * WELL_FRACTION)
 	did_well = lpm >= target
-	next_contrast = clampf(contrast + (STEP if did_well else -STEP), MIN_CONTRAST, MAX_CONTRAST)
+	next_contrast = step_contrast(contrast, did_well, balance_cap)
 	ref_lpm = lpm
 	save()
+
+
+## The next day's contrast: one STEP_LOG step up or down (a factor of 10^0.1, about 1.26:
+## 10 % -> 12.6 %, 50 % -> 63 %), never above `cap` (when > 0) and within 10..100 %.
+## Proportional steps keep a low contrast from jumping far past the balance point: at 10 %
+## a fixed +10 points would double it (docs/research-review.md).
+static func step_contrast(c: float, up: bool, cap := -1.0) -> float:
+	var n := c * pow(10.0, STEP_LOG if up else -STEP_LOG)
+	if up and cap > 0.0:
+		n = minf(n, maxf(cap, c))
+	return clampf(n, MIN_CONTRAST, MAX_CONTRAST)
 
 
 ## A balance check set a new contrast: it replaces today's and any step already chosen.
@@ -155,6 +190,12 @@ func contrast_measured(c: float) -> void:
 	if decided:
 		next_contrast = -1.0
 	save()
+
+
+## The last balance check's balance point (Settings.balance; <= 0 for none): sets the cap
+## a step up can reach.
+func set_balance(balance: float) -> void:
+	balance_cap = balance * pow(10.0, CAP_LOG) if balance > 0.0 else -1.0
 
 
 ## One frame of gaze while playing: `angle` is degrees from the nearer of the piece and
@@ -169,9 +210,12 @@ func add_gaze(delta: float, angle: float, in_well: bool) -> void:
 		gaze_in_well += delta
 
 
-## Adds cleared lines. Returns true the moment today's total reaches `goal` (once a day).
-func add_lines(n: int, goal := 0) -> bool:
+## Adds cleared lines (`depth`: in depth mode). Returns true the moment today's total
+## reaches `goal` (once a day).
+func add_lines(n: int, goal := 0, depth := false) -> bool:
 	lines += n
+	if depth:
+		depth_lines += n
 	if goal <= 0 or goal_met or lines < goal:
 		return false
 	goal_met = true
@@ -228,6 +272,16 @@ func report_double() -> void:
 	save()
 
 
+## Whether the player's eyes are corrected while playing now (Settings.corrected); call
+## while playing. The day's value turns "mixed" if it changes during the day.
+func note_corrected(c: bool) -> void:
+	var v := "yes" if c else "no"
+	if corrected == "":
+		corrected = v
+	elif corrected != v:
+		corrected = "mixed"
+
+
 func save() -> void:
 	var c := ConfigFile.new()
 	c.set_value("today", "day", day)
@@ -243,6 +297,9 @@ func save() -> void:
 	c.set_value("today", "gaze_tracked", gaze_tracked)
 	c.set_value("today", "gaze_on_piece", gaze_on_piece)
 	c.set_value("today", "gaze_in_well", gaze_in_well)
+	c.set_value("today", "corrected", corrected)
+	c.set_value("today", "depth_seconds", depth_seconds)
+	c.set_value("today", "depth_lines", depth_lines)
 	c.set_value("history", "ref_lpm", ref_lpm)
 	c.set_value("today", "goal_met", goal_met)
 	c.set_value("history", "goal_streak", goal_streak)
@@ -266,9 +323,10 @@ func _write_csv() -> void:
 		var tracked := "" if gaze_tracked <= 0.0 else "%.0f" % (gaze_tracked / maxf(seconds, 1.0) * 100.0)
 		var on_piece := "" if gaze_tracked <= 0.0 else "%.0f" % (gaze_on_piece / gaze_tracked * 100.0)
 		var in_well := "" if gaze_tracked <= 0.0 else "%.0f" % (gaze_in_well / gaze_tracked * 100.0)
-		out += "%s,%.1f,%d,%d,%d,%.2f,%.2f,%s,%s,%d,%s,%s,%s\n" % [day, minutes(), games, lines, best_score,
+		out += "%s,%.1f,%d,%d,%d,%.2f,%.3f,%s,%s,%d,%s,%s,%s,%s,%.1f\n" % [day, minutes(), games, lines, best_score,
 			lines_per_minute(), contrast, ("yes" if did_well else "no") if decided else "",
-			"%.2f" % next_contrast if next_contrast > 0.0 else "", double_reports, tracked, on_piece, in_well]
+			"%.3f" % next_contrast if next_contrast > 0.0 else "", double_reports, tracked, on_piece, in_well, corrected,
+			depth_seconds / 60.0]
 	var f := FileAccess.open(csv_path, FileAccess.WRITE)
 	if f:
 		f.store_string(out)

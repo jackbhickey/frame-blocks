@@ -7,6 +7,7 @@ const CELL := 0.03        # metres per cell: the well is 0.3 m wide, 0.6 m tall
 const PREVIEW := 0.7      # next / hold cells relative to CELL
 const BACKGROUND := Color(0.08, 0.08, 0.1)
 const SHADER := preload("res://shaders/dichoptic.gdshader")
+const DEPTH_SHADER := preload("res://shaders/depth_dots.gdshader")
 
 @export var controls: Controls
 
@@ -46,6 +47,8 @@ const SHADER := preload("res://shaders/dichoptic.gdshader")
 @export var balance: BalanceView
 ## The session-start eye check (headset fit, nonius alignment), also a camera child.
 @export var eye_check: EyeCheckView
+## The sharpness and depth tests (scripts/vision/vision_test_view.gd), also a camera child.
+@export var vision: VisionTestView
 
 var rules := GameRules.new()
 var paused := false
@@ -74,11 +77,34 @@ var _toast := ""           # a short message over the well (daily goal reached)
 var _toast_time := 0.0
 var _save_timer := 0.0
 const RETEST_DAYS := 7     # the start screen asks for a balance check when the last is older
+const RETEST_VISION_DAYS := 14   # sharpness and depth tests: "due" after two weeks
 var _game: Node3D          # the well, pieces, HUD: hidden on the start screen
 var _history: HistoryView
 ## "title" (start screen), "history" (from the start screen) or "game".
 var _screen := "title"
 var _play_after_eye := false   # Play ran the day's eye check first: start the game after it
+## Calibrated passthrough (scripts/passthrough.gd): the room through the cameras, the good
+## eye's contrast lowered. Started from the start screen; _screen is "passthrough" meanwhile.
+var _passthrough: Passthrough
+var _pt_contrast := 1.0        # the contrast shown now (left / right nudge it; not saved)
+var _pt_note: Label3D          # how to leave, head-locked; fades after a few seconds
+var _pt_note_time := 0.0
+var _pt_prev := {}
+const PT_NOTE_SECONDS := 6.0
+## Depth mode (scripts/game/depth_logic.gd, shaders/depth_dots.gdshader): the falling piece
+## is hidden in a field of dots and stands out only in 3D. Grip held peeks (shows it as in
+## normal play) instead of holding a piece; each piece moves the disparity staircase.
+var depth_on := false
+var depth: DepthLogic
+var _depth_quad: MeshInstance3D
+var _depth_mat: ShaderMaterial
+var _depth_img: Image
+var _depth_tex: ImageTexture
+var _depth_key := ""          # piece type, place and turn when the dots were last renewed
+var _depth_seed := 0
+var _peek := false            # grip held now
+var _peeked := false          # grip held at some point while this piece fell
+var _depth_view := -1         # FB_DEPTH_VIEW: draw the dots as this eye on the desktop
 
 
 func _ready() -> void:
@@ -94,6 +120,7 @@ func _ready() -> void:
 	if xr_on or progress_file != "":
 		progress = Progress.new(progress_file if progress_file != "" else "user://progress.cfg")
 		var c := progress.open(Time.get_date_string_from_system(), Settings.fellow_contrast)
+		progress.set_balance(Settings.balance)   # caps the daily step up (docs/research-review.md)
 		if not is_equal_approx(c, Settings.fellow_contrast):
 			Settings.fellow_contrast = c   # yesterday's step takes effect today
 			Settings.save_settings()
@@ -103,6 +130,8 @@ func _ready() -> void:
 		balance.finished.connect(_on_balance_finished)
 	if eye_check:
 		eye_check.finished.connect(_on_eye_check_finished)
+	if vision:
+		vision.finished.connect(_on_vision_finished)
 
 	_game = Node3D.new()
 	add_child(_game)
@@ -112,7 +141,12 @@ func _ready() -> void:
 	_piece = _multimesh(4, CELL, _mat_weak)
 	_next = _multimesh(4 * GameRules.NEXT_COUNT, CELL * PREVIEW, _mat_weak)
 	_hold = _multimesh(4, CELL * PREVIEW, _mat_weak)
+	_build_depth()
 	_build_hud()
+	_passthrough = Passthrough.new()
+	_passthrough.camera = camera
+	_passthrough.hide_while_running = [self]   # the well, the menus, the history
+	add_child(_passthrough)
 
 	if controls:
 		controls.pause_pressed.connect(_toggle_pause)
@@ -129,10 +163,18 @@ func _ready() -> void:
 			origin.pose_recentered.connect(_place_soon)
 	rules.spawned.connect(_draw_previews)
 	rules.locked.connect(_draw_stack)
+	rules.locked.connect(_on_piece_locked)
 	rules.lines_cleared.connect(_on_lines_cleared)
 	rules.game_over.connect(_on_game_over)
 	rules.mode = Settings.mode
 	rules.start_level = Settings.start_level
+	# FB_DEPTH=1 plays depth mode on the desktop; FB_DEPTH_VIEW=0|1 draws its dots as that
+	# eye (the desktop shows one view, so the piece is invisible there, as to one eye).
+	if OS.get_environment("FB_DEPTH") == "1":
+		Settings.depth_mode = true
+	if OS.has_environment("FB_DEPTH_VIEW"):
+		_depth_view = OS.get_environment("FB_DEPTH_VIEW").to_int()
+	_setup_depth()
 	rules.start()
 	_draw_stack()
 	_draw_previews()
@@ -172,6 +214,13 @@ func _ready() -> void:
 		_toggle_pause.call_deferred()
 	if OS.get_environment("FB_OVER") == "1":
 		(func(): rules._end()).call_deferred()
+	# FB_VISION=acuity|stereo[:trial|result] opens a sharpness / depth test (screenshots).
+	if OS.has_environment("FB_VISION") and vision:
+		(func():
+			var v := OS.get_environment("FB_VISION").split(":")
+			start_vision(v[0])
+			if v.size() > 1:
+				vision.debug_show(v[1])).call_deferred()
 	# FB_EYECHECK=fit|nonius opens the eye check at that step (nonius: weak arms offset).
 	if OS.has_environment("FB_EYECHECK") and eye_check:
 		(func():
@@ -231,6 +280,7 @@ func _on_balance_finished(r: Dictionary) -> void:
 		fellow_stack_contrast = Settings.fellow_contrast
 		if progress and r.reliable:
 			progress.contrast_measured(Settings.fellow_contrast)
+			progress.set_balance(Settings.balance)
 	if _screen == "title":
 		_show_title("balance")
 	else:
@@ -261,9 +311,25 @@ func _on_eye_check_finished(_r: Dictionary) -> void:
 		paused = false
 
 
+## Hides the board and runs the sharpness ("acuity") or depth ("stereo") test, from the
+## start screen; it returns there afterwards.
+func start_vision(kind: String) -> void:
+	if vision == null:
+		return
+	paused = true
+	visible = false
+	_menu.close()
+	vision.start(kind)
+
+
+func _on_vision_finished(_r: Dictionary) -> void:
+	visible = true
+	_show_title("acuity" if vision.kind == "acuity" else "stereo")
+
+
 func _on_lines_cleared(_rows, n: int, _kind) -> void:
 	_draw_stack()
-	if progress and progress.add_lines(n, Settings.daily_goal):
+	if progress and progress.add_lines(n, Settings.daily_goal, depth_on):
 		_toast = "DAILY GOAL REACHED\n%d lines today\nstreak: %d day%s" % [
 			progress.lines, progress.streak(), "" if progress.streak() == 1 else "s"]
 		_toast_time = 4.0
@@ -277,14 +343,19 @@ func _on_game_over() -> void:
 	_new_best = false
 	if progress:
 		progress.game_over(rules.score)
-		_new_best = progress.record_game(MODE_KEYS[rules.mode], rules.score, rules.lines,
-			rules.time, rules.completed)
+		# Depth mode scores aren't comparable (the piece is harder to see, no hold).
+		if not depth_on:
+			_new_best = progress.record_game(MODE_KEYS[rules.mode], rules.score, rules.lines,
+				rules.time, rules.completed)
+	_end_depth_game()
 
 
 ## Starts a game with the mode and level chosen in the menu.
 func new_game() -> void:
+	_end_depth_game()
 	rules.mode = Settings.mode
 	rules.start_level = Settings.start_level
+	_setup_depth()
 	rules.start()
 	_new_best = false
 	paused = false
@@ -303,11 +374,14 @@ const MODE_HINTS := [
 ]
 const BALANCE_HINT := "Measures how much your weak eye is behind and sets the good eye's contrast to match. About 3 minutes."
 const EYE_HINT := "Headset fit, then lining up the cross (eye alignment). About a minute."
+const FOVEATION_NAMES := ["Off", "Low", "Medium", "High"]
+const DEPTH_HINT := "On: the falling piece hides in a field of dots and only stands out in 3D, with both eyes working together. Hold grip to peek whenever you lose it (grip doesn't hold pieces here). The 3D effect gets finer while you place pieces without peeking."
+const PASSTHROUGH_HINT := "See your room through the cameras, with your good eye at your calibrated contrast (%d %%). Stay seated while it's on. B or menu comes back."
 
 
 func _open_menu() -> void:
 	var over := rules.state == GameRules.State.OVER
-	var mode_name: String = GameRules.MODE_NAMES[rules.mode]
+	var mode_name: String = GameRules.MODE_NAMES[rules.mode] + (" (depth)" if depth_on else "")
 	_menu.open("GAME OVER" if over else "PAUSED", [
 		{"id": "resume", "label": "Back" if over else "Resume", "hint": "Back to the game."},
 		{"id": "restart", "label": "Play again" if over else "Restart",
@@ -358,10 +432,13 @@ func _show_title(cursor := "") -> void:
 			s += "  ·  streak %d" % progress.streak()
 		status.append({"text": s})
 	var eye_today := Settings.eye_check_date == Time.get_date_string_from_system()
-	_menu.open("FRAME BLOCKS", [
-		{"id": "play", "label": "Play", "hint": "Start a %s game.%s" % [GameRules.MODE_NAMES[Settings.mode],
+	var items := [
+		{"id": "play", "label": "Play", "hint": "Start a %s game%s.%s" % [GameRules.MODE_NAMES[Settings.mode],
+			" in depth mode" if Settings.depth_mode else "",
 			"" if eye_today else " The eye check comes first, once a day (B skips it)."]},
 		{"id": "mode", "label": "Mode", "choices": GameRules.MODE_NAMES, "index": Settings.mode, "hints": MODE_HINTS},
+		{"id": "depth", "label": "Depth mode", "choices": ["Off", "On"], "index": 1 if Settings.depth_mode else 0,
+			"hint": DEPTH_HINT},
 		{"id": "level", "label": "Start level", "choices": levels, "index": Settings.start_level - 1,
 			"hint": "The speed a Marathon or Zen game starts at."},
 		{"id": "goal", "label": "Daily goal", "choices": goals.map(func(g): return "%d lines" % g),
@@ -370,11 +447,29 @@ func _show_title(cursor := "") -> void:
 		{"header": "EYES"},
 		{"id": "balance", "label": "Balance check", "tag": balance_tag, "tag_warn": true, "hint": BALANCE_HINT},
 		{"id": "eye", "label": "Eye check", "tag": "done today" if eye_today else "", "hint": EYE_HINT},
+		{"id": "acuity", "label": "Sharpness test", "tag": _due_tag(VisionTestView.ACUITY_LOG, RETEST_VISION_DAYS),
+			"tag_warn": true, "hint": "How small a letter each eye can read, one eye at a time. About 4 minutes. Every two weeks is enough to see progress."},
+		{"id": "stereo", "label": "Depth test", "tag": _due_tag(VisionTestView.STEREO_LOG, RETEST_VISION_DAYS),
+			"tag_warn": true, "hint": "How fine a depth difference your two eyes can see together (3D vision). About 2 minutes. Every two weeks."},
+	]
+	# Only where the headset lets the game show the room (the Frame's own runtime, not
+	# SteamVR streaming from the PC). FB_PT_ROW=1 shows it on the desktop, for screenshots.
+	if Passthrough.supported() or OS.get_environment("FB_PT_ROW") == "1":
+		items.append({"id": "passthrough", "label": "Calibrated passthrough",
+			"hint": PASSTHROUGH_HINT % roundi(Settings.fellow_contrast * 100)})
+	items.append_array([
+		{"header": "HEADSET"},
+		{"id": "foveation", "label": "Foveated rendering", "choices": FOVEATION_NAMES,
+			"index": clampi(Settings.foveation, 0, 3),
+			"hint": "Draws the edges of your view in less detail to save power. Off is sharpest; if the picture warps or swims when you turn your head, keep it off."},
+		{"id": "corrected", "label": "Wearing my correction", "choices": ["No", "Yes"], "index": 1 if Settings.corrected else 0,
+			"hint": "Glasses, contacts or headset lens inserts for your prescription. Saved with every day and test, so results with and without correction aren't mixed up."},
 		{"header": "PROGRESS"},
 		{"id": "history", "label": "History and records",
 			"hint": "Your days of play, balance checks, eye checks and personal bests."},
 		{"id": "quit", "label": "Quit", "hint": "Close Frame Blocks. Today's play is saved."},
-	], {"subtitle": "A block puzzle with a different view for each eye", "status": status,
+	])
+	_menu.open("FRAME BLOCKS", items, {"subtitle": "A block puzzle with a different view for each eye", "status": status,
 		"cursor": cursor if cursor != "" else "play", "closable": false, "logo": true})
 
 
@@ -383,6 +478,85 @@ func _begin_game() -> void:
 	_screen = "game"
 	_game.visible = true
 	new_game()
+
+
+## Calibrated passthrough: the room with the good eye at the calibrated contrast. The board
+## and menu are hidden; B or the menu button comes back to the start screen. Left / right
+## change the contrast for this time only (Settings is not changed).
+func _start_passthrough() -> void:
+	_menu.close()
+	_pt_contrast = Settings.fellow_contrast
+	if not _passthrough.start(_pt_contrast, Settings.weak_eye):
+		_show_title("passthrough")
+		return
+	_screen = "passthrough"
+	_pt_prev = {"left": true, "right": true, "up": true, "down": true}   # no repeat of a held stick
+	_show_pt_note()
+
+
+func _stop_passthrough() -> void:
+	_passthrough.stop()
+	if _pt_note:
+		_pt_note.visible = false
+	_show_title("passthrough")
+
+
+func _passthrough_input(delta: float, input: GameInput) -> void:
+	if input.rotate_ccw:
+		_stop_passthrough()
+		return
+	var step := 0
+	var shade := 0
+	var held_now := {"left": input.left, "right": input.right, "up": input.hard_drop_held, "down": input.soft_drop}
+	for key in held_now:
+		var held: bool = held_now[key]
+		if held and not _pt_prev.get(key, false):
+			match key:
+				"left": step -= 1
+				"right": step += 1
+				"up": shade += 1
+				"down": shade -= 1
+		_pt_prev[key] = held
+	if step != 0:
+		# 1 % steps in the range that matters (calibrated values are low), 5 % above it
+		var size := 0.01 if _pt_contrast + step * 0.01 <= 0.25 else 0.05
+		_pt_contrast = clampf(snappedf(_pt_contrast + step * size, 0.01), 0.0, 1.0)
+		_passthrough.set_contrast(_pt_contrast)
+	if shade != 0:
+		_passthrough.set_veil(snappedf(_passthrough.veil_brightness + shade * 0.05, 0.01))
+	if input.rotate_cw:
+		_passthrough.set_dither(not _passthrough.dither)
+	if step != 0 or shade != 0 or input.rotate_cw:
+		print("Passthrough: fellow contrast %.2f, fade grey %.2f, pattern %s (not saved)" % [
+			_pt_contrast, _passthrough.veil_brightness, "on" if _passthrough.dither else "off"])
+		_show_pt_note()
+	_pt_note_time += delta
+	if _pt_note and _pt_note.visible:
+		_pt_note.modulate.a = clampf(PT_NOTE_SECONDS + 1.0 - _pt_note_time, 0.0, 1.0)
+		_pt_note.outline_modulate.a = _pt_note.modulate.a
+		if _pt_note_time > PT_NOTE_SECONDS + 1.0:
+			_pt_note.visible = false
+
+
+## The reminder of how to leave, a little below the middle of the view; shown again on a
+## contrast change.
+func _show_pt_note() -> void:
+	if _pt_note == null:
+		var parent: Node = camera if camera else self
+		_pt_note = UI.text(parent, "", 30, UI.TEXT, Vector3(0, -0.11, -0.6),
+			HORIZONTAL_ALIGNMENT_CENTER)
+		_pt_note.outline_size = 10
+		_pt_note.outline_modulate = Color(0, 0, 0, 1)
+		_pt_note.no_depth_test = true
+		_pt_note.render_priority = 10
+	var changed := not is_equal_approx(_pt_contrast, Settings.fellow_contrast)
+	_pt_note.text = "Good eye contrast %d %%%s    grey %d %%    pattern %s\nleft / right: contrast    up / down: grey    A: pattern on / off    B or menu: back\nStay seated" % [
+		roundi(_pt_contrast * 100), "  (calibrated %d %%, not saved)" % roundi(Settings.fellow_contrast * 100) if changed else "",
+		roundi(_passthrough.veil_brightness * 100), "on" if _passthrough.dither else "off"]
+	_pt_note.visible = true
+	_pt_note.modulate.a = 1.0
+	_pt_note.outline_modulate.a = 1.0
+	_pt_note_time = 0.0
 
 
 func _menu_action(action: String) -> void:
@@ -399,9 +573,12 @@ func _menu_action(action: String) -> void:
 		"eye":
 			_menu.close()
 			start_eye_check()
+		"acuity", "stereo":
+			start_vision(action)
 		"title":
 			if progress and rules.state != GameRules.State.OVER:
 				progress.save()
+			_end_depth_game()
 			_show_title()
 		"play":
 			_menu.close()
@@ -410,6 +587,8 @@ func _menu_action(action: String) -> void:
 				start_eye_check()
 			else:
 				_begin_game()
+		"passthrough":
+			_start_passthrough()
 		"history":
 			_menu.close()
 			_screen = "history"
@@ -417,7 +596,11 @@ func _menu_action(action: String) -> void:
 		"quit":
 			if progress:
 				progress.save()
+			_end_depth_game()
 			get_tree().quit()
+		"changed:depth":
+			Settings.depth_mode = _menu.choice("depth") == "On"
+			Settings.save_settings()
 		"changed:mode":
 			Settings.mode = GameRules.MODE_NAMES.find(_menu.choice("mode"))
 			Settings.save_settings()
@@ -427,6 +610,12 @@ func _menu_action(action: String) -> void:
 		"changed:goal":
 			Settings.daily_goal = str(_menu.choice("goal")).to_int()
 			Settings.save_settings()
+		"changed:corrected":
+			Settings.corrected = _menu.choice("corrected") == "Yes"
+			Settings.save_settings()
+		"changed:foveation":
+			Settings.foveation = FOVEATION_NAMES.find(_menu.choice("foveation"))
+			Settings.save_settings()    # xr_start.gd applies it at once (Settings.changed)
 
 
 ## Counts play time; pauses for a break reminder or the daily notice.
@@ -439,7 +628,10 @@ func _count_play(delta: float) -> void:
 		var b := Gaze.angle_to(origin, to_global(_cells_mid(rules.piece_cells(rules.ghost_pos()))))
 		var angle := a if b < 0.0 else minf(a, b)
 		progress.add_gaze(delta, angle, _gaze_in_well(origin, angle))
-	match progress.add_play(delta):
+	progress.note_corrected(Settings.corrected)
+	if depth_on and depth:
+		depth.seconds += delta
+	match progress.add_play(delta, depth_on):
 		"break":
 			paused = true
 			_notice = "BREAK TIME\n\n%d minutes played. Look at something far\naway for a minute, then carry on.\n\nmenu: resume" % roundi(Progress.BREAK_MINUTES)
@@ -481,6 +673,7 @@ func _gaze_in_well(origin: Node3D, sim_angle: float) -> bool:
 func _exit_tree() -> void:
 	if progress:
 		progress.save()
+	_end_depth_game()
 
 
 var _demo := false
@@ -490,6 +683,37 @@ var _shot := ""
 var _shot_after := 4.0
 var _time := 0.0
 var _gaze_seen := false   # "eye gaze: tracking" printed once, for the logs
+
+
+## FB_DEPTH_VIEW=pair with FB_SHOT: saves the right eye's and the left eye's dots side by
+## side (cross your eyes to fuse them and the piece stands out), then quits.
+func _shot_pair() -> void:
+	var path := _shot
+	set_process(false)
+	# FB_DEPTH_ARCSEC pins the disparity for the picture (the demo never peeks, so its own
+	# staircase runs down to the finest depth).
+	if depth and OS.has_environment("FB_DEPTH_ARCSEC"):
+		depth = DepthLogic.new(OS.get_environment("FB_DEPTH_ARCSEC").to_float())
+	# Crop to the well, so the two halves sit close enough to fuse.
+	var cam := get_viewport().get_camera_3d()
+	var h := GameRules.VISIBLE_ROWS * CELL
+	var a0 := cam.unproject_position(to_global(Vector3(-0.2, h + 0.02, 0)))
+	var a1 := cam.unproject_position(to_global(Vector3(0.2, -0.02, 0)))
+	var rect := Rect2i(Vector2i(a0), Vector2i(a1 - a0))
+	var halves := []
+	for view in [1, 0]:
+		_depth_view = view
+		_draw_depth(rules.piece >= 0 and rules.state == GameRules.State.PLAYING)
+		await RenderingServer.frame_post_draw
+		await RenderingServer.frame_post_draw
+		halves.append(get_viewport().get_texture().get_image().get_region(rect))
+	var a: Image = halves[0]
+	var out := Image.create(a.get_width() * 2, a.get_height(), false, a.get_format())
+	out.blit_rect(halves[0], Rect2i(Vector2i.ZERO, a.get_size()), Vector2i.ZERO)
+	out.blit_rect(halves[1], Rect2i(Vector2i.ZERO, a.get_size()), Vector2i(a.get_width(), 0))
+	out.save_png(path)
+	print("screenshot: ", path)
+	get_tree().quit()
 
 
 func _demo_input(delta: float) -> GameInput:
@@ -511,6 +735,10 @@ func _demo_input(delta: float) -> GameInput:
 
 func _process(delta: float) -> void:
 	_time += delta
+	if _shot != "" and _time >= _shot_after and OS.get_environment("FB_DEPTH_VIEW") == "pair":
+		_shot_pair()
+		_shot = ""
+		return
 	if _shot != "" and _time >= _shot_after:
 		get_viewport().get_texture().get_image().save_png(_shot)
 		print("screenshot: ", _shot)
@@ -523,8 +751,14 @@ func _process(delta: float) -> void:
 	if balance and balance.active():
 		balance.handle(delta, input)
 		return
+	if vision and vision.active():
+		vision.handle(delta, input)
+		return
 	if eye_check and eye_check.active():
 		eye_check.handle(delta, input)
+		return
+	if _screen == "passthrough":
+		_passthrough_input(delta, input)
 		return
 	_update_grab()
 	if _demo:
@@ -546,6 +780,10 @@ func _process(delta: float) -> void:
 			new_game()
 	else:
 		var was_clearing := rules.state == GameRules.State.CLEARING
+		if depth_on:
+			_peek = input.hold_held
+			_peeked = _peeked or (_peek and rules.piece >= 0)
+			input.hold = false    # grip peeks in depth mode
 		_count_play(delta)
 		rules.step(delta, input)
 		if was_clearing and rules.state != GameRules.State.CLEARING:
@@ -588,6 +826,17 @@ func _retest_due() -> bool:
 	return now - last >= RETEST_DAYS * 86400
 
 
+## "due" when the newest row of the log at `path` is `days` old or more, "not done yet"
+## when there is none, else "".
+func _due_tag(path: String, days: int) -> String:
+	var rows := HistoryView.read_csv(path)
+	if rows.is_empty():
+		return "not done yet"
+	var last := Time.get_unix_time_from_datetime_string(rows.back().date)
+	var now := Time.get_unix_time_from_datetime_string(Time.get_datetime_string_from_system())
+	return "due" if now - last >= days * 86400 else ""
+
+
 ## Puts the well in front of the head: `distance` ahead along where the head faces
 ## (level, ignoring pitch), its middle `below_eye` under eye level, turned to face you.
 func place_in_front() -> void:
@@ -608,10 +857,16 @@ func place_in_front() -> void:
 
 ## The menu button: opens the menu (also after a game over), or closes it.
 func _toggle_pause() -> void:
+	if vision and vision.active():
+		vision.cancel()    # the menu button stops a sharpness / depth test
+		return
 	if (balance and balance.active()) or (eye_check and eye_check.active()):
 		return
 	if _screen == "history":
 		_show_title("history")
+		return
+	if _screen == "passthrough":
+		_stop_passthrough()
 		return
 	if _screen != "game":
 		return
@@ -751,7 +1006,7 @@ func _box(pos: Vector3, size: Vector3, mat: ShaderMaterial, color: Color) -> voi
 func _build_hud() -> void:
 	var w := GameRules.COLS * CELL
 	var h := GameRules.VISIBLE_ROWS * CELL
-	_hud = _label(Vector3(-w / 2 - 0.13, h * 0.55, 0), HORIZONTAL_ALIGNMENT_LEFT)
+	_hud = _label(Vector3(-w / 2 - 0.17, h * 0.55, 0), HORIZONTAL_ALIGNMENT_LEFT)
 	_label(Vector3(-w / 2 - 0.09, h - 0.01, 0), HORIZONTAL_ALIGNMENT_CENTER).text = "HOLD"
 	_label(Vector3(w / 2 + 0.09, h - 0.01, 0), HORIZONTAL_ALIGNMENT_CENTER).text = "NEXT"
 	_banner = _label(Vector3(0, h * 0.6, CELL), HORIZONTAL_ALIGNMENT_CENTER)
@@ -792,11 +1047,23 @@ func _draw_stack() -> void:
 				cells.append(_cell_pos(x, y))
 				colors.append(Color.WHITE if flash.has(y) else PieceData.COLORS[v - 1])
 	_set_cells(_stack, cells, colors)
+	if depth_on and _depth_img:
+		for y in GameRules.VISIBLE_ROWS:
+			for x in GameRules.COLS:
+				_depth_img.set_pixel(x, y, Color(1, 0, 0) if rules.cell(x, y) != 0 else Color(0, 0, 0))
+		_depth_tex.update(_depth_img)
 
 
 func _draw_piece() -> void:
-	if rules.piece < 0 or rules.state != GameRules.State.PLAYING:
+	var playing := rules.piece >= 0 and rules.state == GameRules.State.PLAYING
+	if depth_on:
+		_draw_depth(playing)
+	if not playing:
 		_piece.multimesh.visible_instance_count = 0
+		_ghost.multimesh.visible_instance_count = 0
+		return
+	if depth_on and not _peek:
+		_piece.multimesh.visible_instance_count = 0   # only the dots show it
 		_ghost.multimesh.visible_instance_count = 0
 		return
 	var color: Color = PieceData.COLORS[rules.piece]
@@ -806,7 +1073,7 @@ func _draw_piece() -> void:
 		cells.append(_cell_pos(c.x, c.y))
 		colors.append(color)
 	_set_cells(_piece, cells, colors)
-	if show_ghost:
+	if show_ghost and not depth_on:
 		var ghost := []
 		for c in rules.piece_cells(rules.ghost_pos()):
 			ghost.append(_cell_pos(c.x, c.y))
@@ -865,6 +1132,8 @@ func _draw_hud() -> void:
 		_:
 			text += "\nLEVEL\n%d\n\nLINES\n%d\n" % [rules.level, rules.lines]
 	text += "\n%s" % rules.last_clear
+	if depth_on and depth:
+		text += "\n\nDEPTH\n%d arcsec\n%s" % [roundi(depth.arcsec()), "peeking" if _peek else "grip: peek"]
 	if progress:
 		text += "\n\nTODAY\n%d / %d min\n%d / %d lines" % [floori(progress.minutes()),
 			roundi(Progress.CAP_MINUTES), progress.lines, Settings.daily_goal]
@@ -886,6 +1155,92 @@ func _draw_hud() -> void:
 		_banner.text = ""
 
 
+## The dot field (shaders/depth_dots.gdshader) on a quad just in front of the back panel,
+## behind the blocks; shown only in depth mode.
+func _build_depth() -> void:
+	var w := GameRules.COLS * CELL
+	var h := GameRules.VISIBLE_ROWS * CELL
+	_depth_img = Image.create(GameRules.COLS, GameRules.VISIBLE_ROWS, false, Image.FORMAT_R8)
+	_depth_tex = ImageTexture.create_from_image(_depth_img)
+	_depth_mat = ShaderMaterial.new()
+	_depth_mat.shader = DEPTH_SHADER
+	_depth_mat.set_shader_parameter("stack", _depth_tex)
+	_depth_mat.set_shader_parameter("grid", Vector2(GameRules.COLS, GameRules.VISIBLE_ROWS))
+	_depth_mat.set_shader_parameter("cell_size", CELL)
+	_depth_mat.set_shader_parameter("background", BACKGROUND * 1.6)
+	var quad := QuadMesh.new()
+	quad.size = Vector2(w, h)
+	_depth_quad = MeshInstance3D.new()
+	_depth_quad.mesh = quad
+	_depth_quad.material_override = _depth_mat
+	_depth_quad.position = Vector3(0, h / 2, -CELL * 0.5)
+	_depth_quad.visible = false
+	_game.add_child(_depth_quad)
+
+
+## Turns depth mode on or off for the game about to start (Settings.depth_mode) and starts a
+## new staircase where the last depth game left off.
+func _setup_depth() -> void:
+	depth_on = Settings.depth_mode
+	_depth_quad.visible = depth_on
+	_peek = false
+	_peeked = false
+	_depth_key = ""
+	depth = DepthLogic.new(Settings.depth_arcsec) if depth_on else null
+	_depth_logged = false
+
+
+var _depth_logged := false
+
+
+## A piece locked: one step of the depth staircase.
+func _on_piece_locked() -> void:
+	if depth_on and depth:
+		depth.piece_done(_peeked)
+	_peeked = _peek    # still holding grip: the next piece starts peeked
+
+
+## Writes the depth game's row (depth_log.csv) and keeps where the next one starts. Once
+## per game; only where the play log is kept (headset, or tests with FB_PROGRESS_FILE).
+func _end_depth_game() -> void:
+	if depth == null or _depth_logged or progress == null:
+		return
+	var line := depth.log_line(Time.get_datetime_string_from_system(), MODE_KEYS[rules.mode],
+		fellow_stack_contrast, Settings.corrected_text())
+	if line == "":
+		return
+	_depth_logged = true
+	var path := progress.cfg_path.get_base_dir().path_join(DepthLogic.LOG_PATH.get_file())
+	CsvLog.append(path, DepthLogic.HEADER, line)
+	Settings.depth_arcsec = depth.next_start()
+	Settings.save_settings()
+
+
+## Depth mode: the piece's cells, the disparity and fresh dots whenever the piece moves.
+func _draw_depth(playing: bool) -> void:
+	var cells := PackedVector2Array()
+	var key := "none"
+	if playing:
+		for c in rules.piece_cells():
+			cells.append(Vector2(c.x, c.y))
+		key = "%d %s %d" % [rules.piece, rules.pos, rules.rot]
+	if key != _depth_key:
+		_depth_key = key
+		_depth_seed = (_depth_seed + 1) % 1000000
+		_depth_mat.set_shader_parameter("seed", _depth_seed)
+	while cells.size() < 4:
+		cells.append(Vector2(-99, -99))
+	_depth_mat.set_shader_parameter("cells", cells)
+	_depth_mat.set_shader_parameter("cell_count", 4)
+	var dist := distance
+	if camera and dichoptic:
+		dist = clampf(camera.global_position.distance_to(_depth_quad.global_position), 0.3, 3.0)
+	var shift := DepthLogic.shift_metres(depth.arcsec(), dist) if depth else 0.0
+	_depth_mat.set_shader_parameter("half_shift", shift / CELL / 2.0)
+	_depth_mat.set_shader_parameter("fellow_contrast", fellow_stack_contrast)
+	_depth_mat.set_shader_parameter("force_view", _depth_view)
+
+
 func _over_text() -> String:
 	var t := ""
 	match rules.mode:
@@ -895,7 +1250,11 @@ func _over_text() -> String:
 			t = "TIME UP\n%d points" % rules.score if rules.completed else "TOPPED OUT\n%d points" % rules.score
 		_:
 			t = "GAME OVER\n%d points" % rules.score
-	if _new_best:
+	if depth_on and depth:
+		t += "\n%d pieces, %d peeks" % [depth.pieces, depth.peeks]
+		if depth.best > 0.0:
+			t += "\nfinest depth: %d arcsec" % roundi(depth.best)
+	elif _new_best:
 		t += "\nNEW PERSONAL BEST!"
 	elif progress and progress.records.has(MODE_KEYS[rules.mode]):
 		var best: float = progress.records[MODE_KEYS[rules.mode]]

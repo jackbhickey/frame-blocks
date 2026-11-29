@@ -183,16 +183,10 @@ func _close(r: Dictionary) -> void:
 
 
 func _log(r: Dictionary) -> void:
-	var header := "date,weak_eye,offset_h_deg,offset_v_deg,offset_h_prism,offset_v_prism,arm_vanished"
-	var text := FileAccess.get_file_as_string(LOG_PATH) if FileAccess.file_exists(LOG_PATH) else ""
-	if not text.begins_with(header + "\n"):
-		text = header + "\n"
-	text += "%s,%s,%.2f,%.2f,%.1f,%.1f,%s\n" % [Time.get_datetime_string_from_system(),
+	CsvLog.append(LOG_PATH, "date,weak_eye,offset_h_deg,offset_v_deg,offset_h_prism,offset_v_prism,arm_vanished,corrected",
+		"%s,%s,%.2f,%.2f,%.1f,%.1f,%s,%s" % [Time.get_datetime_string_from_system(),
 		"left" if Settings.weak_eye == 0 else "right", r.offset_deg.x, r.offset_deg.y,
-		r.prism.x, r.prism.y, "yes" if r.vanished else "no"]
-	var f := FileAccess.open(LOG_PATH, FileAccess.WRITE)
-	if f:
-		f.store_string(text)
+		r.prism.x, r.prism.y, "yes" if r.vanished else "no", Settings.corrected_text()])
 
 
 # --- building -------------------------------------------------------------------------

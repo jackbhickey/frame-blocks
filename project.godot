@@ -42,8 +42,14 @@ dichoptic_enabled={
 openxr/enabled=true
 ; 2 = local floor
 openxr/reference_space=2
-openxr/foveation_level=2
-openxr/foveation_dynamic=true
+; Foveation is a player setting (Settings.foveation, start screen > Headset), applied when
+; the session starts: off by default (the native Frame build warped on head turns, and
+; dynamic foveation is the main suspect; the GPU has plenty of headroom without it). No pop-up
+; when OpenXR cannot start (desktop runs):
+; the game runs flat instead.
+openxr/startup_alert=false
+openxr/foveation_level=0
+openxr/foveation_dynamic=false
 ; The runtime's own controller models (SteamVR offers XR_EXT_render_model): see
 ; OpenXRRenderModelManager in scenes/main.tscn.
 openxr/extensions/render_model=true

@@ -51,6 +51,7 @@ func read() -> GameInput:
 	g.hard_drop = _edge("hard", held.hard)
 	g.hard_drop_held = held.hard
 	g.hold = _edge("hold", held.hold)
+	g.hold_held = held.hold
 	g.trigger_left = _edge("tl", left_hand != null and left_hand.get_is_active() \
 		and left_hand.get_float("trigger") > 0.7)
 	g.trigger_right = _edge("tr", right_hand != null and right_hand.get_is_active() \

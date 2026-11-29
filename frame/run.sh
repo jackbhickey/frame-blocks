@@ -24,6 +24,15 @@ for f in /etc/xdg/openxr/1/active_runtime.json "${XDG_CONFIG_HOME:-$HOME/.config
 	[ -e "$f" ] && echo "openxr runtime file: $f -> $(readlink -f "$f")"
 done
 
+# One-off arguments (frame/frame.sh probe): read once from $data/args, then removed.
+if [ -s "$data/args" ]; then
+	extra=$(cat "$data/args")
+	rm -f "$data/args"
+	echo "extra arguments: $extra"
+	# shellcheck disable=SC2086
+	set -- $extra "$@"
+fi
+
 echo "== game"
 "$here/frame_blocks.arm64" "$@"
 status=$?

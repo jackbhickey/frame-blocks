@@ -126,6 +126,13 @@ What the player saw on the headset, and the guesses to check first:
    `XRCamera3D.position` and the head pose's tracking confidence each second, and which
    reference space the session actually got. SteamVR logged a recenter at 21:20:56 during
    the run.
+   **Checked later the same day:** `xr_start.gd` now logs `head: position ..., confidence ..`
+   every 2 s for the first 30 s. Natively the position does change (about 20 cm forward and
+   back while leaning) at confidence 2 (high), and the runtime offers LOCAL_FLOOR. So it is
+   not rotation-only tracking. A tester also reported **warping when turning the head left
+   and right** natively; not investigated yet (dropped frames / reprojection are the next
+   guess). The session also logs `OpenXR available refresh rates: [72.0]` and
+   `render target size: (1728, 1728)`.
 2. **The picture looks low resolution.** The swapchain was 1728 pixels per eye ("added
    swapchain size 1728" from SteamVR's `fdm_injection` layer). Guesses: the runtime's
    recommended size is lower natively than when streaming, and Godot uses it as-is
@@ -143,5 +150,26 @@ What the player saw on the headset, and the guesses to check first:
    fixation, natively and streamed, and compare. A fix would be a short grace time for
    low-confidence samples, or smoothing, rather than wider thresholds.
 
-Items 1 to 3 need changes in `scripts/` (logging, then fixes), which another session
-owns.
+### Changes made for these (2026-11-28, not yet tried on the headset)
+
+- **Warping on head turns:** dynamic foveated rendering is the main suspect. SteamVR's
+  fragment density map layer (`fdm_injection` in the log) follows the gaze, so the sharp
+  region moves as the head and eyes move, and frame timing was fine (6 dropped frames in
+  54 s, about 4 ms CPU and GPU per frame at 72 Hz), so the headset doesn't need it for
+  speed. Foveation is now **off by default** (`xr/openxr/foveation_level=0`), and it's a
+  player setting: start screen > Headset > Foveated rendering (Off / Low / Medium / High),
+  applied live by `xr_start.gd` (`Settings.foveation`). Try Off, then Medium, and turn
+  your head: if the warping comes and goes with it, that's the cause. If it stays with
+  foveation off, the next things to try are submitting the depth buffer
+  (`xr/openxr/submit_depth_buffer=true`, which gives the runtime's reprojection depth) and
+  SteamVR's compositor timing for that run.
+- **Low resolution:** foveation off also removes the coarse edges. The render target stays
+  the runtime's recommended 1728 pixels per eye: Godot 4.7 has no project setting for a
+  larger one, and `OpenXRInterface.render_target_size_multiplier` only works before
+  OpenXR starts (at engine start-up). Still open.
+- **Blinks during the balance check:** the gaze now has to stay off the cross for 80 ms
+  (`STRAY_TIME` in `balance_view.gd`) before a flash is repeated or the wait for fixation
+  restarts. A blink or one noisy sample is shorter than that; a real look away is longer.
+  This applies when streaming too.
+- **No pop-ups from desktop runs:** `xr/openxr/startup_alert=false`, so when OpenXR can't
+  start (desktop runs, headset off) the game runs flat without an alert window.

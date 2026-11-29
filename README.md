@@ -21,6 +21,7 @@ scripts/game/game_input.gd one frame's input for the rules
 scripts/game/controls.gd   VR controllers, keyboard and gamepad -> GameInput
 scripts/game/board_view.gd draws the game with per-eye materials, HUD, test hooks
 shaders/dichoptic.gdshader per-eye contrast: VIEW_INDEX picks the weak or fellow eye's contrast
+shaders/depth_dots.gdshader depth mode: the falling piece as a random-dot stereogram (scripts/game/depth_logic.gd)
 scripts/game/game_menu.gd  start screen and pause menu; scripts/ui/ the menus' look and the history screen
 scripts/passthrough.gd     Calibrated passthrough: room view with the fellow eye's contrast reduced (docs/passthrough.md)
 tools/passthrough_probe.*  logs what the XR runtime offers for passthrough, then quits
@@ -37,7 +38,7 @@ export_presets.cfg         "Steam Frame Arm64": Linux arm64 build
 | Rotate clockwise | A, Y on the Frame (A, X on Touch) | Up, X | A |
 | Rotate anticlockwise | B, X on the Frame (B, Y on Touch) | Z, Ctrl | B |
 | Hard drop | trigger, thumbstick up (pushed fully), Frame d-pad up | Space | d-pad up, Y |
-| Hold | grip, bumper | C, Shift | shoulder buttons |
+| Hold (peek in depth mode) | grip, bumper | C, Shift | shoulder buttons |
 | Menu (pause, options) | menu | Esc, P | Start |
 | Move the board | grip the handle under the well, or select "Move the board in front of me" in the menu | | |
 
@@ -61,8 +62,14 @@ godot --headless --path . --script res://tests/test_rules.gd
 godot --headless --path . --script res://tests/test_balance.gd
 godot --headless --path . --script res://tests/test_progress.gd
 godot --headless --path . --script res://tests/test_passthrough.gd
+godot --headless --path . --script res://tests/test_vision.gd
+godot --headless --path . --script res://tests/test_depth.gd
 FB_EYE=weak FB_DEMO=1 FB_SHOT=shot.png godot --xr-mode off --path .
 ```
+
+Add `--xr-mode off` to every desktop command, the tests and `--import` too, when a
+headset runtime is installed. Otherwise Godot starts OpenXR, which can wake SteamVR or show
+a prompt in the headset.
 
 `FB_EYE=weak|fellow` shows that eye's view. `FB_DEMO=1` plays random moves. `FB_SHOT`
 saves a screenshot after `FB_SHOT_AFTER` seconds (default 4) and quits. The game logs play
@@ -85,12 +92,14 @@ The defaults follow the trials summarised in [docs/dichoptic-research.md](docs/d
 
 - The weak eye alone sees the falling piece, the landing preview (ghost), the next piece, and hold.
 - The good eye alone sees the settled stack. It starts at 20 % contrast, with a 10 % minimum.
-  It changes by ±10 % a day after 30 minutes of play.
+  It changes by one step a day after 30 minutes of play (see [Daily play](#daily-play)).
 - Both eyes see the frame and the HUD.
 
 Frame Blocks is a binocular puzzle game with per-eye contrast settings. It's not a medical
-device, and it doesn't diagnose or treat any condition. If you have amblyopia, talk to an
-eye care professional.
+device, and it doesn't diagnose, treat or prevent any condition. Talk to an eye care
+professional before you use per-eye contrast settings. For background on how games like
+this are designed, and what to watch for, see
+[docs/research-review.md](docs/research-review.md).
 
 ## Building for the Steam Frame
 
@@ -167,10 +176,14 @@ scripts/progress/progress.gd):
   balance check. The HUD shows today's minutes and the good eye's contrast.
 - After 30 minutes in a day, the game decides once. It compares your lines per minute today with
   the last decided day's (2 a minute on the first day). If you reach at least 90 % of that, the good eye's
-  contrast goes up 10 points for the next day. Otherwise it goes down 10 (never below 10 %
-  or over 100 %). The HUD then shows "tomorrow N %." A balance check replaces the chosen step.
+  contrast goes up one step for the next day. Otherwise it goes down one step. A step is
+  0.1 log units, a factor of about 1.26 (10 % becomes 12.6 %), so a low contrast doesn't jump
+  far past your balance point. A step up never goes more than 0.2 log units (a factor of
+  about 1.6) above your last balance check, because lines per minute also rises as you get
+  better at the puzzle. The contrast stays between 10 % and 100 %. The HUD then shows
+  "tomorrow N %." A balance check replaces the chosen step.
 - You get a break reminder every 20 minutes of play. At 60 minutes a day, you get a notice.
-  This is the dose used in the studies, and you can keep playing.
+  The research studies used about an hour a day. You can keep playing.
 - `play_log.csv` (next to `settings.cfg`) has one line per day. It lists minutes, games,
   lines, best score, lines per minute, contrast, the decision, and double-vision reports
   (B in the check).
@@ -209,6 +222,66 @@ project.godot, with no per-eye data). When you stream from a PC, turn on SteamVR
 
 For details, limits, and next steps, see docs/eye-tracking.md.
 
+## Sharpness and depth tests
+
+Two tests on the start screen, under EYES, let you track your vision over time. Repeat them
+every two weeks, at the same time of day, and compare them in History > Vision. The start
+screen tags each one "due" after two weeks. Every log records whether you set "Wearing my
+correction" (glasses, contacts or headset lens inserts), so results with and without
+correction stay apart.
+
+- **Sharpness test:** a letter E for one eye at a time, while the other eye sees black (like
+  a patch). Push the stick the way the E's arms point. Select B if you can't tell. The letter
+  shrinks until you start missing (a 3-down, 1-up staircase on logMAR). The result is a chart
+  line such as 6/24 (20/80). It tests your weak eye first, then your good eye for comparison,
+  in about 4 minutes.
+- **Depth test:** random dots on a grey card, where one square of dots floats in front of the
+  rest. You only see the square when both eyes work together. Push the stick towards it. The
+  depth shrinks (a 2-down, 1-up staircase) to the finest depth you can see, in seconds of arc.
+  It takes about 2 minutes.
+
+The headset's pixels limit both tests. On a display of about 20 pixels a degree, no letter
+smaller than about 6/17 can be drawn, so a good eye usually scores at that limit. The result
+screen and the log say when you reach it. The tests measure your eyes in the
+headset, without glasses. They track change, and they don't replace an eye test.
+
+`acuity_log.csv` and `stereo_log.csv` in the user folder hold every result. Code:
+scripts/vision/ (`AcuityLogic`, `StereoLogic`, `LogStaircase`, `VisionTestView`) and
+shaders/vision.gdshader. `FB_VISION=acuity|stereo[:trial|result]` opens a test for
+screenshots.
+
+## Depth mode
+
+Depth mode trains 3D vision during play. Turn it on with the Depth mode setting
+on the start screen. It works with every mode. The well's background becomes a field of
+random dots, and the falling piece is a patch of the same kind of dots that floats a little
+in front of the field. Each eye alone sees only dots. The piece's shape only appears when
+your two eyes' views come together, as in the depth test. Depth gains were the most
+consistent result of adult training studies (docs/research-review.md).
+
+- **Peek:** hold grip to show the piece as in normal play. Grip doesn't hold pieces in this
+  mode. Peek whenever you lose the piece.
+- **Difficulty:** each piece is one step of a 3-down, 1-up staircase on the disparity. Three
+  pieces in a row without a peek make the piece float less far out; a peek makes it float
+  further out. The disparity settles near the finest depth you place about four pieces in
+  five at, and the HUD shows it in seconds of arc. The next depth game starts a step easier
+  than where the last one settled.
+- The game counts on you to peek: a piece dropped without seeing it also counts as seen.
+- The good eye's dots use the same contrast as its stack, so the weak eye isn't drowned out.
+- The dots change whenever the piece moves, so movement can't show it to one eye.
+- Depth play counts towards breaks, the daily notice and the daily goal, but not towards the
+  daily contrast step: the decision waits for 30 minutes of normal play. Depth games set no
+  personal bests. History > Records shows the finest depth you've placed three pieces in a
+  row at.
+
+`depth_log.csv` holds one row per depth game: minutes, pieces, peeks, start, end and
+settled disparity, the finest disparity placed three in a row, the good eye's contrast, and
+correction. The play log has a `depth_minutes` column. `FB_DEPTH=1` plays depth mode on the
+desktop. The desktop shows one eye's view, so the piece is invisible there. With
+`FB_DEPTH_VIEW=pair` and `FB_SHOT`, the game saves both eyes' views side by side
+(`FB_DEPTH_ARCSEC` sets the disparity). Cross your eyes until the two wells overlap, and the
+piece stands out.
+
 ## Modes, records, and the daily goal
 
 - **Marathon:** endless play. A new level starts every 10 lines from the chosen start level
@@ -232,21 +305,25 @@ The game opens on a start screen. It shows:
   last one is a week old.
 - Today's play: minutes, lines and your streak of days at the daily goal.
 - **Play**, with the mode, start level and daily goal to change before you start.
-- The balance check and the eye check.
+- The balance check, the eye check, and the sharpness and depth tests.
+- **Headset:** foveated rendering (off by default; Low, Medium or High draw the edges of
+  your view in less detail), and whether you're wearing your correction.
 - **History and records**, and **Quit**.
 
-History has four pages. Push the stick left or right to turn them, and select B to go back:
+History has five pages. Push the stick left or right to turn them, and select B to go back:
 
 - **Play:** minutes a day as columns of blocks, and a table of the last days. Green means the
   good eye's contrast went up the next day. Orange means it went down.
 - **Balance:** your balance checks over time, and whether each one was reliable.
+- **Vision:** your weak eye's sharpness over time (one block per chart line), and your
+  sharpness and depth results.
 - **Eye checks:** where the nonius cross lined up each time.
 - **Records:** personal bests per mode and all-time totals.
 
 The menus use the game's own blocks. A backboard is framed like the well, and each row is a block.
 The selected row lights up in a piece colour, with a T-piece cursor. Code: scripts/game/game_menu.gd,
 scripts/ui/ui.gd, scripts/ui/history_view.gd and shaders/ui_block.gdshader.
-`FB_TITLE=history FB_TITLE_PAGE=0..3` opens a history page for screenshots.
+`FB_TITLE=history FB_TITLE_PAGE=0..4` opens a history page for screenshots.
 
 ## Calibrated passthrough
 

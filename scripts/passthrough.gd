@@ -68,6 +68,12 @@ func start(contrast: float, weak_eye: int) -> bool:
 			_saved_visible[n] = n.visible
 			n.visible = false
 	_make_veil(vp)
+	set_veil(veil_brightness)
+	set_dither(dither)
+	# Foveation renders the edges at a lower resolution, which would turn the dither pattern
+	# into coarse blocks there: off while passthrough runs.
+	_saved_foveation = xr.foveation_level
+	xr.foveation_level = 0
 	set_contrast(contrast)
 	running = true
 	print("Passthrough on: fellow contrast %.2f, weak eye %s" % [contrast, "left" if weak_eye == 0 else "right"])
@@ -86,6 +92,7 @@ func stop() -> void:
 	var xr := XRServer.find_interface("OpenXR")
 	if xr and xr.is_initialized():
 		xr.set_environment_blend_mode(_saved_blend_mode)
+		xr.foveation_level = _saved_foveation
 	var vp := get_viewport()
 	vp.transparent_bg = _saved_transparent_bg
 	_restore_background()
@@ -101,6 +108,28 @@ func stop() -> void:
 func set_contrast(contrast: float) -> void:
 	if _veil:
 		(_veil.material_override as ShaderMaterial).set_shader_parameter(&"contrast", clampf(contrast, 0.0, 1.0))
+
+
+## Dithered veil (see passthrough_veil.gdshader): on by default, because the Frame's
+## compositor drops the camera entirely above about 80 % alpha.
+var dither := true
+var _saved_foveation := 0
+
+func set_dither(on: bool) -> void:
+	dither = on
+	if _veil:
+		(_veil.material_override as ShaderMaterial).set_shader_parameter(&"dither", on)
+
+
+## How light the grey is that the fellow eye's room fades towards: 0 = black, 1 = white
+## (a screen grey level, sRGB). Kept for the next start too.
+var veil_brightness := 0.3
+
+func set_veil(brightness: float) -> void:
+	veil_brightness = clampf(brightness, 0.0, 1.0)
+	if _veil:
+		var b := veil_brightness
+		(_veil.material_override as ShaderMaterial).set_shader_parameter(&"veil", Color(b, b, b))
 
 
 func _exit_tree() -> void:

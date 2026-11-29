@@ -4,79 +4,123 @@ Goal: see the real room through the Steam Frame, with the fellow (good) eye's co
 reduced to the player's calibrated value (`Settings.fellow_contrast`, from the balance check)
 while the weak eye sees the room normally.
 
-## What the runtime offers (probed 2026-11-28)
+## Status (2026-11-28)
 
-Setup: Windows PC, SteamVR 2.18.4 OpenXR runtime ("SteamVR/OpenXR : cv"), Steam Link to
-the Frame, Godot 4.7.2. Probe: `godot --path . --verbose res://tools/passthrough_probe.tscn`
-(SteamVR running; prints `PROBE:` lines and quits after 300 frames).
+**Works in the native build on the Frame** (`frame/frame.sh go`, see steam-frame-native.md).
+Start screen > EYES > **Calibrated passthrough** (the row only appears when the runtime
+allows passthrough). A tester tried it in the headset: with the dithered veil it "pretty much
+works". It does **not** work when streamed from the PC through SteamVR (see below).
 
-| Question | Answer |
+While it runs, the board and menus are hidden and a short head-locked note shows the numbers
+and controls, then fades:
+
+| Control | Does |
 |---|---|
-| Environment blend modes | **OPAQUE only.** No `ALPHA_BLEND`, no `ADDITIVE`, both at start-up and after the session began. |
-| `XR_FB_passthrough`, `XR_HTC_passthrough`, `XR_META_*passthrough`, `XR_ANDROID_passthrough*` | **Not offered.** The runtime's 42 extensions are listed in the `--verbose` log; none is for passthrough. (The DLL contains those names only in its generic enum-to-text table.) |
-| `OpenXRInterface.is_passthrough_supported()` | Says `true`, but this is misleading: it's deprecated, and it doesn't match the blend mode list. Ignore it and check the blend modes. |
-| SteamVR internals | `vrclient_x64.dll` has an internal `IVRCameraPassthroughInternal_001` (SteamVR's own room view) that apps can't use. The Steam Link driver (`driver_vrlink`) implements `IVRCameraComponent_003` and logs "Initializing camera", so the Frame's cameras do reach SteamVR on the PC. |
+| left / right | fellow-eye contrast, 1 % steps up to 25 %, 5 % above. Not saved. |
+| up / down | the veil's grey level (0 = black). Not saved; starts at 30 %. |
+| A | dither on / off (off = plain partial alpha, for comparison) |
+| B or menu | back to the start screen |
 
-**Result: an OpenXR app on this runtime can't show passthrough.** The compositor ignores the
-game's alpha (opaque mode), so nothing the game draws can let the camera image through.
+Each change is logged (`Passthrough: fellow contrast ..., fade grey ..., pattern ...`), so
+`frame/frame.sh log` shows what the player chose.
 
-## How the module works (once a runtime allows it)
+## What the runtimes offer
+
+| | PC: SteamVR 2.18.4 over Steam Link | Native on the Frame (SteamVR/OpenXR 2.18.2) |
+|---|---|---|
+| Environment blend modes | **OPAQUE only** | **OPAQUE and ALPHA_BLEND** |
+| Passthrough extensions (`XR_FB_passthrough`, `XR_HTC_passthrough`, `XR_META_*`, `XR_ANDROID_*`, a Valve one) | none | none, and none needed: ALPHA_BLEND alone shows the colour cameras wherever the game's alpha is low |
+| Reference spaces | | VIEW, LOCAL, STAGE, LOCAL_FLOOR |
+| Swapchain | | `R8G8B8A8_SRGB`, 1728 x 1728 per eye, 72 Hz only |
+
+The full native extension list is in the `--verbose` log (`frame/frame.sh probe`).
+`OpenXRInterface.is_passthrough_supported()` says true on the PC too and is wrong there:
+`Passthrough.supported()` checks the blend mode list instead.
+
+The Frame has full-colour camera passthrough (reported by a tester); colour versus black and white
+wasn't specifically checked in the test.
+
+## The ~80 % alpha cut-off, and the dither
+
+With plain partial alpha the veil worked at fellow contrast 0.20 (alpha 0.80) but at 0.15
+(alpha 0.85) the camera image vanished completely in that eye, with any veil colour,
+repeatably (the log shows a tester stepping 20 → 15 → 10 → 15 → 20 %). The Frame's
+compositor seems to treat alpha above about 0.8 as fully opaque rather than blending.
+Calibrated values are often lower than that (10 % is the minimum), so partial alpha can't work.
+
+The fix (`shaders/passthrough_veil.gdshader`, `dither = true`): every veil pixel is either
+alpha 0 (camera) or alpha 1 (grey), in an 8 x 8 ordered (Bayer) pattern whose share of grey
+pixels is 1 − contrast (checked on the desktop: 90.6 % at contrast 0.10). The pattern's
+offset changes every frame so it doesn't read as a fixed screen. Foveation is switched off
+while passthrough runs so the edges keep full resolution and the dots stay fine.
+
+The veil colour: mid grey (0.5) looked white and foggy to a tester; the board's dark
+background colour went black at low contrast. Now a grey level the player sets live
+(default 0.3). The calibrated contrast was measured on game blocks against a dark
+background; using it for the room is a first guess, not a measured equivalent.
+
+Premultiplied alpha: with only alpha 0 and 1 the question no longer matters.
+
+## Open questions
+
+- **Best default grey**, and whether the player's chosen grey (and contrast tweak) should be
+  saved. Read the logs from testers' sessions for the values they settled on.
+- Whether the dither shimmers or shows a screen-door pattern for long sessions; a blue-noise
+  pattern would look calmer than Bayer if so.
+- Where exactly the cut-off is (a 1 % sweep with `A` = pattern off now shows it: 20 % works,
+  15 % doesn't).
+- **Warping when turning the head** in the native build (the game's own 3D scene, not the
+  camera view, which the runtime draws). Not investigated yet. The head-position log
+  (`head: position ...` for the first 30 s) shows positional tracking does work natively:
+  the head moved about 20 cm with confidence 2 (high). Next to check: dropped frames and
+  reprojection (SteamVR's compositor stats), and the open issues in steam-frame-native.md.
+
+## How the module works
 
 `scripts/passthrough.gd` (`class_name Passthrough`) + `shaders/passthrough_veil.gdshader`:
 
 1. Switch the OpenXR environment blend mode to `ALPHA_BLEND`, set the viewport's
-   `transparent_bg`, and set the environment background to a transparent colour. The runtime
-   then shows the camera wherever the game's alpha is 0.
-2. Hide the game (`hide_while_running`: the well, HUD, ...).
-3. Draw one full-view quad (clip-space, attached to the XR camera). Its shader uses
-   `VIEW_INDEX`, like `dichoptic.gdshader`:
-   - weak eye: alpha 0, plain camera image;
-   - fellow eye: mid grey at alpha `1 - contrast`, so that eye sees
-     `contrast × room + (1 − contrast) × grey`. The average brightness stays about the same
-     and only the contrast drops, as in the game.
-
-OpenXR composites the projection layer per eye (each eye has its own image and its own
-camera view), so a per-eye veil is possible in principle once alpha blending exists.
-
-API:
+   `transparent_bg`, and set the environment background to a transparent colour.
+2. Hide the game (`hide_while_running`: in the game, the board node, which holds the well
+   and the menus).
+3. Draw one full-view quad (clip space, attached to the XR camera). Its shader uses
+   `VIEW_INDEX`, like `dichoptic.gdshader`: weak eye alpha 0 (plain camera image); fellow
+   eye the veil, dithered as above.
 
 ```gdscript
 var pt := Passthrough.new()
-pt.hide_while_running = [board]          # nodes to hide while it runs
+pt.camera = camera
+pt.hide_while_running = [board]
 add_child(pt)
-if Passthrough.supported():              # static; false on SteamVR 2.18.4
+if Passthrough.supported():              # static; false on SteamVR over Steam Link
     pt.start(Settings.fellow_contrast, Settings.weak_eye)   # returns false if refused
-pt.set_contrast(0.15)                    # change it live
+pt.set_contrast(0.15)                    # live
+pt.set_veil(0.3)                         # grey level, 0 = black
+pt.set_dither(true)
 pt.stop()                                # back to opaque, nodes shown again
 ```
 
 Signals: `started`, `stopped`. `stop()` also runs when the node leaves the tree.
 
-To check on the headset when a runtime allows it: the veil writes premultiplied alpha
-(`veil * a, a`), which is what OpenXR expects by default. If the fellow eye looks darker
-than `contrast × room + (1 − contrast) × grey`, the runtime is reading the alpha as
-unpremultiplied: change the shader to `render_mode blend_mix` with `ALBEDO = veil`. Also note the calibrated contrast was
-measured on game blocks. Using it for the room is a first guess, not a measured equivalent.
+## Running the probe
 
-Also, the Steam Frame's passthrough cameras are reported to be **monochrome**, so even
-working passthrough would probably be black and white, not colour.
+`tools/passthrough_probe.tscn` logs the blend modes, render size, refresh rates and head
+position for 10 s, then quits.
 
-## What would make it work
+- PC: `godot --path . --verbose res://tools/passthrough_probe.tscn` (SteamVR running).
+- Frame: `bash frame/frame.sh probe`. Release builds refuse a scene path on the command
+  line, so `run.sh` passes `--verbose -- --probe` (read once from
+  `~/.local/share/frame-blocks/args`) and `xr_start.gd` switches to the probe scene.
 
-1. **SteamVR adds `ALPHA_BLEND` or `XR_FB_passthrough` to its OpenXR runtime.** Then the module works as written
-   (`supported()` turns true), with only the alpha check above. Re-run the probe after
-   SteamVR updates.
-2. **A native build on the Frame**, if the on-headset runtime lists `ALPHA_BLEND`. Run the
-   probe there first. (The native build is on hold.)
-3. **Draw the camera image ourselves** with OpenVR's public camera API (`IVRTrackedCamera`:
-   `HasCamera`, `AcquireVideoStreamingService`, `GetVideoStreamFrameBuffer`). Steam Link's
-   driver has a camera component, so this might deliver frames on the PC. The game would
-   copy each frame into a texture and draw it on a per-eye quad. The contrast part is then
-   easy, because the game owns the pixels. Costs: a native GDExtension (C++) to call OpenVR from Godot,
-   reprojecting the camera image to each eye, and latency (headset → PC → headset) that may
-   make the room lag behind head movement. **Not yet checked:** whether `HasCamera` is true
-   and frames arrive. A small OpenVR query (C# via PowerShell, or C++) would tell. This was
-   not tried yet: opening the camera stream needs the player's permission first.
+## The PC (streamed) case
 
-SteamVR's own room view (dashboard) can't help: it's drawn by the compositor for both
-eyes, and the app can't change one eye.
+SteamVR 2.18.4 on the PC offers only OPAQUE, so the compositor ignores the game's alpha.
+`vrclient_x64.dll` has an internal `IVRCameraPassthroughInternal_001` (SteamVR's own room
+view) that apps can't use; the Steam Link driver implements `IVRCameraComponent_003`, so the
+cameras do reach the PC. Ways it could work there:
+
+1. SteamVR adds `ALPHA_BLEND` (or a passthrough extension) on the PC: the module then works
+   as written. Re-run the probe after SteamVR updates.
+2. Draw the camera image ourselves with OpenVR's public `IVRTrackedCamera` API (a C++
+   GDExtension, per-eye reprojection, and headset → PC → headset latency). Not checked
+   whether frames arrive.

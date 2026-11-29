@@ -11,6 +11,8 @@ var hard_drop := false
 ## Up held (stick up, d-pad up, Space; the trigger too): menus that move things use it.
 var hard_drop_held := false
 var hold := false
+## Hold's button held now (depth mode: grip held shows the hidden piece).
+var hold_held := false
 
 ## Each controller's trigger pressed this frame (menus pick a side with them).
 var trigger_left := false

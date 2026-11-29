@@ -16,6 +16,7 @@ func _init() -> void:
 	test_csv()
 	test_gaze()
 	test_goal_and_records()
+	test_depth_mode()
 	print("FAILED: %d" % failures if failures else "ALL PASSED")
 	quit(1 if failures else 0)
 
@@ -48,17 +49,21 @@ func play(p: Progress, minutes: float, lpm: float) -> Array:
 	return events
 
 
+func near(a: float, b: float) -> bool:
+	return absf(a - b) < 0.0005
+
+
 func test_good_day() -> void:
 	print("a good day raises the good eye next day")
 	var p := fresh("good")
 	check(is_equal_approx(p.open("2026-12-01", 0.1), 0.1), "first day keeps the measured contrast")
 	var ev := play(p, 31, 4.0)
 	check("decided" in ev and p.did_well, "4 lines a minute on day 1 counts as doing well")
-	check(is_equal_approx(p.next_contrast, 0.2), "next day: 10 % -> 20 %")
+	check(near(p.next_contrast, 0.1259), "next day: 10 % -> 12.6 % (one 0.1 log step)")
 	var p2 := Progress.new(p.cfg_path)
 	check(is_equal_approx(p2.open("2026-12-01", 0.1), 0.1), "same day: today's contrast stays")
 	var p3 := Progress.new(p.cfg_path)
-	check(is_equal_approx(p3.open("2026-12-02", 0.1), 0.2), "next day: the step takes effect")
+	check(near(p3.open("2026-12-02", 0.1), 0.1259), "next day: the step takes effect")
 	check(p3.minutes() == 0.0 and not p3.decided, "next day starts from zero")
 
 
@@ -67,11 +72,16 @@ func test_bad_day() -> void:
 	var p := fresh("bad")
 	p.open("2026-12-01", 0.3)
 	play(p, 30, 5.0)
-	check(p.did_well and is_equal_approx(p.next_contrast, 0.4), "day 1: 5 lines a minute, up to 40 %")
+	check(p.did_well and near(p.next_contrast, 0.3777), "day 1: 5 lines a minute, up to 37.8 %")
 	var q := Progress.new(p.cfg_path)
-	q.open("2026-12-02", 0.4)
+	q.open("2026-12-02", 0.3)
 	play(q, 30, 4.0)   # under 90 % of 5
-	check(not q.did_well and is_equal_approx(q.next_contrast, 0.3), "day 2: 4 lines a minute (under 90 % of 5), back to 30 %")
+	check(not q.did_well and near(q.next_contrast, 0.3), "day 2: 4 lines a minute (under 90 % of 5), back to 30 %")
+	var c := fresh("capped")
+	c.open("2026-12-01", 0.15)
+	c.set_balance(0.104)    # cap: 0.104 x 10^0.2 = 16.5 %
+	play(c, 31, 4.0)
+	check(c.did_well and near(c.next_contrast, 0.1648), "a step up stops 0.2 log above the last balance point (15 % -> 16.5 %, not 18.9 %)")
 	var r := fresh("floor")
 	r.open("2026-12-01", 0.1)
 	play(r, 30, 0.5)
@@ -114,7 +124,7 @@ func test_csv() -> void:
 	q.save()
 	var rows := FileAccess.get_file_as_string(DIR.path_join("play_log.csv")).split("\n", false)
 	check(rows.size() == 3 and rows[0] == Progress.HEADER, "a header and one line per day (%d lines)" % rows.size())
-	check(rows[1].begins_with("2026-12-01,31.0,1,") and ",1234," in rows[1] and ",yes,0.20,1," in rows[1],
+	check(rows[1].begins_with("2026-12-01,31.0,1,") and ",1234," in rows[1] and ",yes,0.126,1," in rows[1],
 		"day 1: minutes, games, best score, did well, next contrast, double vision (%s)" % rows[1])
 	check(rows[2].begins_with("2026-12-02,2.0,0,6,"), "day 2 (%s)" % rows[2])
 
@@ -127,15 +137,40 @@ func test_gaze() -> void:
 		p.add_play(1.0 / 60.0)
 		var a := -1.0 if i < 300 else (2.0 if i < 480 else 20.0)
 		p.add_gaze(1.0 / 60.0, a, i < 540)
+	p.note_corrected(false)
 	p.save()
 	var row: String = FileAccess.get_file_as_string(DIR.path_join("play_log.csv")).split("\n", false)[1]
-	check(row.ends_with(",50,60,80"), "tracked 50 % of play; of that, piece or landing spot 60 %, in the well 80 % (%s)" % row)
+	check(row.ends_with(",50,60,80,no,0.0"), "tracked 50 %% of play; of that, piece or landing spot 60 %%, in the well 80 %%, not corrected, no depth mode (%s)" % row)
+	p.note_corrected(true)
+	check(p.corrected == "mixed", "correction switched on during the day: logged as mixed")
 	var q := fresh("nogaze")
 	q.open("2026-12-01", 0.2)
 	play(q, 1, 3.0)
 	q.save()
 	row = FileAccess.get_file_as_string(DIR.path_join("play_log.csv")).split("\n", false)[1]
-	check(row.ends_with(",,,"), "no eye tracking: the gaze columns stay empty (%s)" % row)
+	check(row.ends_with(",,,,0.0"), "no eye tracking: the gaze columns stay empty (%s)" % row)
+
+
+func test_depth_mode() -> void:
+	print("depth mode play")
+	var p := fresh("depth")
+	p.open("2026-12-01", 0.2)
+	# 40 minutes of depth mode at 1 line a minute: counts for breaks and the goal, not the step.
+	var ev := []
+	for s in 40 * 60:
+		if s % 60 == 0:
+			p.add_lines(1, 100, true)
+		var e := p.add_play(1.0, true)
+		if e != "":
+			ev.append(e)
+	check(not p.decided and ev.count("break") == 2, "40 depth minutes: two break reminders, no decision yet (%s)" % [ev])
+	check(p.lines == 40 and p.lines_per_minute() == 0.0, "depth lines count for the goal, not the pace")
+	var ev2 := play(p, 30, 4.0)
+	check("decided" in ev2 and p.did_well and absf(p.lines_per_minute() - 4.0) < 0.1,
+		"after 30 normal minutes it decides on their pace alone (%.2f a minute)" % p.lines_per_minute())
+	p.save()
+	var row: String = FileAccess.get_file_as_string(DIR.path_join("play_log.csv")).split("\n", false)[1]
+	check(row.ends_with(",40.0"), "the play log has the depth minutes (%s)" % row)
 
 
 func test_goal_and_records() -> void:

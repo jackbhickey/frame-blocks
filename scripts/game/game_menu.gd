@@ -19,12 +19,12 @@ extends Node3D
 
 const WIDTH := 0.6
 const PAD := 0.03
-const ROW := 0.037
-const SLAB_H := 0.03
-const HEAD := 0.032
+const ROW := 0.035
+const SLAB_H := 0.0285
+const HEAD := 0.028
 const STATUS_LINE := 0.028
 const OUT := 0.012                 # how far the selected row slides out
-const LOGO_CELL := 0.0115
+const LOGO_CELL := 0.0102
 const CURSOR_CELL := 0.0085
 ## The T piece pointing right (cells x, y).
 const CURSOR_SHAPE := [Vector2(0, 1), Vector2(0, 0), Vector2(0, -1), Vector2(1, 0)]

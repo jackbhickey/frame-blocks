@@ -1,4 +1,4 @@
-[gd_scene load_steps=10 format=3]
+[gd_scene load_steps=11 format=3]
 
 [ext_resource type="Script" path="res://scripts/xr_start.gd" id="1_xr"]
 [ext_resource type="Script" path="res://scripts/game/board_view.gd" id="2_board"]
@@ -6,6 +6,7 @@
 [ext_resource type="Script" path="res://scripts/controller_models.gd" id="4_models"]
 [ext_resource type="Script" path="res://scripts/balance/balance_view.gd" id="5_balance"]
 [ext_resource type="Script" path="res://scripts/balance/eye_check_view.gd" id="6_eyecheck"]
+[ext_resource type="Script" path="res://scripts/vision/vision_test_view.gd" id="7_vision"]
 
 [sub_resource type="Environment" id="Environment_1"]
 background_mode = 1
@@ -41,6 +42,9 @@ script = ExtResource("5_balance")
 [node name="EyeCheck" type="Node3D" parent="XROrigin3D/XRCamera3D"]
 script = ExtResource("6_eyecheck")
 
+[node name="VisionTest" type="Node3D" parent="XROrigin3D/XRCamera3D"]
+script = ExtResource("7_vision")
+
 [node name="LeftHand" type="XRController3D" parent="XROrigin3D"]
 tracker = &"left_hand"
 
@@ -66,10 +70,11 @@ script = ExtResource("3_controls")
 left_hand = NodePath("../XROrigin3D/LeftHand")
 right_hand = NodePath("../XROrigin3D/RightHand")
 
-[node name="Board" type="Node3D" parent="." node_paths=PackedStringArray("controls", "camera", "balance", "eye_check")]
+[node name="Board" type="Node3D" parent="." node_paths=PackedStringArray("controls", "camera", "balance", "eye_check", "vision")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.78, -0.65)
 script = ExtResource("2_board")
 controls = NodePath("../Controls")
 camera = NodePath("../XROrigin3D/XRCamera3D")
 balance = NodePath("../XROrigin3D/XRCamera3D/BalanceView")
 eye_check = NodePath("../XROrigin3D/XRCamera3D/EyeCheck")
+vision = NodePath("../XROrigin3D/XRCamera3D/VisionTest")

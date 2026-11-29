@@ -12,6 +12,7 @@
 #   frame/frame.sh log [--previous]    the run's log (run.sh's and the game's output)
 #   frame/frame.sh godot-log           Godot's own log file (user://logs/godot.log)
 #   frame/frame.sh check               look for the expected lines in the last log
+#   frame/frame.sh probe               run tools/passthrough_probe.tscn on the headset once
 #   frame/frame.sh shell [command...]  ssh into the headset
 #
 # Settings (environment variables):
@@ -179,6 +180,22 @@ start() {
 	echo "Started. Put the headset on; frame/frame.sh log shows what happened."
 }
 
+# Runs the passthrough probe natively (run.sh reads the one-off arguments) and prints its lines.
+probe() {
+	connect
+	on_headset "mkdir -p $DATA && echo '--verbose -- --probe' > $DATA/args"
+	on_headset python3 devkit-utils/steam-devkit-rpc run-game "gameid=$GAME_ID"
+	echo "Probe started; it quits by itself after about 10 s. Waiting..."
+	local i
+	for i in $(seq 1 40); do
+		sleep 2
+		if on_headset "grep -q 'extra arguments' $DATA/last-run.log && grep -q '== game exit' $DATA/last-run.log" 2>/dev/null; then
+			break
+		fi
+	done
+	on_headset cat "$DATA/last-run.log" | grep -iE 'PROBE|extension|XR_|space|game exit' || true
+}
+
 check() {
 	connect
 	local log
@@ -211,6 +228,7 @@ log)
 	;;
 godot-log) connect; on_headset cat "'$GODOT_LOG'" ;;
 check) check ;;
+probe) probe ;;
 get-utils) get_utils ;;
 shell) connect; exec ssh "${ssh_opts[@]}" "$remote" "$@" ;;
 *) usage ;;
